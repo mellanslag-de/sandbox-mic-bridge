@@ -154,6 +154,16 @@ Then dictate with `/voice` and check that the text arrives. Also find out what t
 
 In the pull request, name the system, the versions of Claude Code and `sbx`, and the result of each step.
 
+## Update
+
+```bash
+git -C ~/src/sandbox-mic-bridge pull
+```
+
+Then restart the server: Ctrl+C and start it again, or end all `sbxc` sessions.
+
+Existing sandboxes keep the stand-in from the time the kit was installed. Only a new sandbox gets the current version.
+
 ## Uninstall
 
 Stop the server, then:
