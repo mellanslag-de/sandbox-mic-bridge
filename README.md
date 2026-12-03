@@ -8,7 +8,7 @@ A small server on the host opens the microphone on demand and streams raw audio 
 |---|---|---|
 | Agent | Claude Code (`/voice`, hold space to talk) | tested with 2.1.335 |
 | Sandbox | [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) (`sbx`) | tested with v0.55.0 |
-| Host | macOS | tested on macOS 26, Apple Silicon. Windows and Linux hosts are untested, see [Limits](#limits) |
+| Host | macOS | tested on macOS 26, Apple Silicon. Windows and Linux hosts are untested, [pull requests welcome](#contributing) |
 
 Why this exists: a Docker Sandbox is a Linux microVM without a sound card, and audio passthrough is not on Docker's roadmap ([sbx-releases #66](https://github.com/docker/sbx-releases/issues/66)).
 
@@ -22,7 +22,7 @@ Why this exists: a Docker Sandbox is a Linux microVM without a sound card, and a
 ## Quick start
 
 ```bash
-git clone <repo-url> ~/src/sandbox-mic-bridge
+git clone https://github.com/mellanslag-de/sandbox-mic-bridge.git ~/src/sandbox-mic-bridge
 ```
 
 Terminal 1, start the mic server:
@@ -145,6 +145,18 @@ Repeat the second line for every existing sandbox. New sandboxes get the new tok
 - A Claude Code update can change the recorder call. Today it is `arecord -f S16_LE -r 16000 -c 1 -t raw -q -`.
 - About 0.2 s pass between the key press and the first audio.
 
+## Contributing
+
+Pull requests for Windows and Linux host support are very welcome.
+
+The sandbox side stays the same on every host, because the sandbox is always a Linux VM. The work is in `mic-server.py`:
+
+- Linux: probably little more than a test with SoX installed and a note on how the microphone permission behaves there
+- Windows: a different recorder call (SoX has no `rec` there, `sox -t waveaudio default` is the likely replacement) and a read loop that does not rely on `select()` on pipes
+- `sbxc` uses `fcntl` and `ps`. It is optional, a port can come later.
+
+Please say in the pull request what you tested and on which system. Support for other sandboxes or agents is welcome too.
+
 ## Troubleshooting
 
 | Symptom | Cause |
@@ -164,3 +176,7 @@ brew uninstall sox
 ```
 
 Remove the alias line from `~/.zshrc`. `/voice` turns voice mode off again in a sandbox. The kit's network rule disappears with the sandbox (`sbx rm <sandbox>`).
+
+## License
+
+[MIT](LICENSE)

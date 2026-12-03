@@ -4,3 +4,4 @@ __pycache__/
 kit-args
 *.log
 *.pid
+.idea/

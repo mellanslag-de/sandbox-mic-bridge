@@ -66,7 +66,6 @@ sbx run claude --kit "$PWD/kit" --kit-args-file ~/.config/sbx-mic/kit-args   # t
 
 ## Not done yet
 
-- Windows and Linux hosts
+- Windows and Linux hosts. The README invites pull requests for both, see its "Contributing" section.
 - Publishing the kit to Docker Hub (`sbx kit push`)
 - A test under a network policy stricter than `allow-all`
-- A license file
