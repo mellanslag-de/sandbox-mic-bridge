@@ -135,13 +135,24 @@ sbx exec <sandbox> sh -c 'timeout 2 "$HOME/.local/bin/arecord" -f S16_LE -r 1600
 
 ## Contributing
 
-Pull requests for Windows and Linux hosts are welcome. The sandbox side is the same everywhere, the work is in `mic-server.py`:
+Pull requests for Windows and Linux hosts are welcome. The sandbox side is the same everywhere, because the sandbox is always a Linux VM. A port changes `mic-server.py`:
 
-- Linux: test with SoX, including whether the sandbox reaches the host's loopback port
-- Windows: SoX has no `rec` there, and the read loop uses `select()` on a pipe
-- `sbxc` uses `fcntl` and `ps`
+- The recorder writes raw PCM (S16_LE, 16 kHz, mono) to stdout. Windows SoX has no `rec`, and the read loop uses `select()` on a pipe.
+- Keep the rules: listen on `127.0.0.1` only, open the microphone only while a client is connected, keep `--max-seconds` and `--max-clients`.
+- `sbxc` uses `fcntl` and `ps`. It is optional, a port can come later.
 
-Please say what you tested and on which system.
+Test from an empty directory, never with this repository as the workspace:
+
+```bash
+sbx kit validate <repo>/kit --kit-arg micToken=00000000000000000000000000000000
+python3 <repo>/mic-server.py                                                     # terminal 1
+sbx run claude --kit <repo>/kit --kit-args-file ~/.config/sbx-mic/kit-args       # terminal 2
+sbx exec <sandbox> sh -c 'timeout 2 "$HOME/.local/bin/arecord" -f S16_LE -r 16000 -c 1 -t raw -q - | wc -c'   # > 0
+```
+
+Then dictate with `/voice` and check that the text arrives. Also find out what the recorder delivers when the microphone permission is denied, so the server can report it (macOS delivers silence).
+
+In the pull request, name the system, the versions of Claude Code and `sbx`, and the result of each step.
 
 ## Uninstall
 

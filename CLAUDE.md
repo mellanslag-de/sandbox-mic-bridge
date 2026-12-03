@@ -44,14 +44,7 @@ macOS gives a recorder in an app without microphone access silence (samples -1..
 
 ## Testing
 
-No test suite. Verify end to end, from an empty scratch directory:
-
-```bash
-sbx kit validate <repo>/kit --kit-arg micToken=00000000000000000000000000000000
-python3 <repo>/mic-server.py                                                     # terminal 1
-sbx run claude --kit <repo>/kit --kit-args-file ~/.config/sbx-mic/kit-args       # terminal 2
-sbx exec <sandbox> sh -c 'timeout 2 "$HOME/.local/bin/arecord" -f S16_LE -r 16000 -c 1 -t raw -q - | wc -c'   # > 0
-```
+No test suite. Verify end to end with the steps in README.md, section "Contributing".
 
 - Every recording shows `MIC ON` / `MIC OFF` with byte count in the server output.
 - Driving Claude Code from a script needs a pty with a window size. A held key is a space about every 30 ms.
