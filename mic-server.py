@@ -14,6 +14,7 @@ The token is created on first start in ~/.config/sbx-mic/kit-args, the file you 
 `sbx run claude --kit <repo>/kit --kit-args-file ~/.config/sbx-mic/kit-args`.
 """
 import argparse
+from array import array
 import hmac
 import os
 import secrets
@@ -31,6 +32,7 @@ REC_ARGS = ["-q", "--buffer", "1024", "-t", "raw", "-r", "16000",
             "-e", "signed", "-b", "16", "-c", "1", "-"]
 TOKEN_KEY = "micToken"  # name of the kit argument, see kit/sbx-mic.yaml
 SEND_TIMEOUT = 5  # seconds a client may stall before the mic is closed
+SILENCE_PEAK = 1  # macOS gives a recorder without microphone access samples of -1..1 only
 
 
 def log(msg):
@@ -77,7 +79,7 @@ def stream_mic(conn, peer, rec, max_seconds):
     proc = subprocess.Popen([rec] + REC_ARGS, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     log(f"MIC ON  {peer}")
-    sent, reason = 0, "client closed"
+    sent, peak, odd, reason = 0, 0, b"", "client closed"
     try:
         conn.settimeout(SEND_TIMEOUT)
         out = proc.stdout.fileno()
@@ -95,6 +97,13 @@ def stream_mic(conn, peer, rec, max_seconds):
                     break
                 conn.sendall(data)
                 sent += len(data)
+                if peak <= SILENCE_PEAK:  # stop measuring once there is a signal
+                    data = odd + data
+                    even = len(data) // 2 * 2
+                    odd = data[even:]
+                    samples = array("h", data[:even])
+                    if samples:
+                        peak = max(peak, max(samples), -min(samples))
     except OSError as exc:  # includes a stalled client (send timeout)
         reason = type(exc).__name__
     finally:
@@ -107,7 +116,9 @@ def stream_mic(conn, peer, rec, max_seconds):
                 proc.wait()
         hint = ""
         if sent == 0 and reason == "recorder ended":
-            hint = f", rec exited with {proc.returncode} without audio (microphone permission?)"
+            hint = f", rec exited with {proc.returncode} without audio"
+        elif sent and peak <= SILENCE_PEAK:
+            hint = ", silence only: does the app that started this server have microphone access?"
         log(f"MIC OFF {peer} {time.time() - started:.1f}s {sent} bytes ({reason}{hint})")
 
 
