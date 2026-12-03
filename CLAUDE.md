@@ -1,73 +1,60 @@
 # sandbox-mic-bridge
 
-Voice input for coding agents inside sandboxes without an audio device. A host server streams the microphone over loopback TCP, a stand-in for the recorder command inside the sandbox fetches the stream.
-
-Supported today: Claude Code `/voice` in Docker Sandboxes (`sbx`) on a macOS host. `README.md` is the user documentation and the source of truth for commands.
+Host microphone for Claude Code `/voice` in Docker Sandboxes (`sbx`) on macOS. `README.md` is the user documentation and the source of truth for commands.
 
 ## Files
 
-- `mic-server.py` — host server. Listens on `127.0.0.1:47130`, starts SoX `rec` per connection. Creates the token file on first start.
-- `kit/sbx-mic.yaml` — `sbx` kit (schema v3, `kind: mixin`). One install step that writes the `arecord` stand-in, its config and Claude Code's voice settings into the sandbox, plus the network rule for `localhost:47130`. The stand-in's source is embedded in this file.
-- `sbxc` — optional comfort wrapper (Python). Creates the sandbox with the kit, offers `sbx kit add` for sandboxes without it, starts and stops the server, runs the session.
+- `mic-server.py`: host server on `127.0.0.1:47130`, starts SoX `rec` per connection. Creates the token file on first start.
+- `kit/sbx-mic.yaml`: `sbx` kit (schema v3, mixin). One install step writes the `arecord` stand-in (its source is embedded here), its config and Claude Code's voice settings. Plus the network rule for `localhost:47130`.
+- `sbxc`: optional wrapper. It must stay a thin layer over the server and the kit: nothing may work only through `sbxc`.
 
-The public interface is `mic-server.py` plus the kit, used with plain `sbx` commands. `sbxc` must stay a thin layer over those two. Do not add behavior that only works through `sbxc`.
-
-The README leads with `sbxc` as the quick start and documents the plain `sbx` commands right after it. Keep both paths working and documented.
-
-No build step, no dependencies beyond the Python standard library, SoX and `sbx`.
-
-## Naming
-
-The repository name is generic on purpose. `sbx-mic` is the name of the Docker Sandboxes integration: the kit, the state directory `~/.config/sbx-mic`, the marker string in the stand-in. Support for another sandbox or host platform goes next to the existing parts, the server protocol stays shared.
+Python standard library, SoX and `sbx` only. No build step.
 
 ## Facts the code depends on
 
-Claude Code (2.1.335) on Linux without a sound card (`/proc/asound/cards` missing or empty) records through `arecord`:
+Claude Code (2.1.335) without a sound card records through `arecord`:
 
 - `arecord --version` must exit 0
-- probe: `arecord -f S16_LE -r 16000 -c 1 -t raw /dev/null`. A failed probe is remembered for the whole Claude Code process. The stand-in therefore answers the probe without touching the network and always exits 0.
+- probe: `arecord -f S16_LE -r 16000 -c 1 -t raw /dev/null`. A failed probe disables voice for the whole Claude Code process, so the stand-in answers it without network and exits 0.
 - recording: `arecord -f S16_LE -r 16000 -c 1 -t raw -q -`, raw PCM on stdout until SIGTERM
-- voice mode is on when `~/.claude/settings.json` has `voiceEnabled: true` and `voice: {enabled: true, mode: "hold"}`. Without it, holding space types spaces.
+- voice mode needs `voiceEnabled: true` and `voice: {enabled: true, mode: "hold"}` in `~/.claude/settings.json`
 
-A Claude Code update can change any of this. Check these calls first when voice stops working after an update.
+Check these first when voice breaks after a Claude Code update.
 
 `sbx` (0.55):
 
-- The sandbox reaches host loopback ports through `host.docker.internal:<port>`. Policy rules name them as `localhost:<port>`.
-- `--kit` is accepted only when a sandbox is created. `sbx kit add` adds a kit later, rebuilds the container and asks to approve new network rules.
-- `sbx kit add` does not apply `files:` entries of a kit. Keep the kit to `install` steps.
-- The kit name comes from the directory name (`kit`). The kit argument is therefore the unqualified `micToken`.
-- `integrates: ["claude"]` makes our install step run after the Claude kit has written `~/.claude/settings.json`.
-- Kits from Git URLs are blocked by default (`kit.allowedSources`). Users clone the repository and point `--kit` at `kit/`.
-- A sandbox auto-stops 30 s after its last session disconnects.
+- The sandbox reaches host port `47130` as `host.docker.internal:47130`. Policy rules name it `localhost:47130`.
+- `sbx kit add` ignores `files:` entries. Keep the kit to `install` steps.
+- The kit name comes from the directory name, so the kit argument is the unqualified `micToken`.
+- `integrates: ["claude"]` runs the install step after the Claude kit has written `~/.claude/settings.json`.
+- `sbx kit pack` / `push` reject schema v3 kits.
+- Under a `deny-all` policy the kit's rule is enough. Transcription goes to `api.anthropic.com`, which the Claude kit allows.
+
+macOS gives a recorder in an app without microphone access silence (samples -1..1), not an error. The server logs `silence only` then.
 
 ## Rules
 
-- The server binds to `127.0.0.1` only. Never `0.0.0.0`.
-- No secret in the repository. The token lives in `~/.config/sbx-mic/kit-args` (mode 600, line `micToken=<32+ hex>`), override the directory with `SBX_MIC_HOME`. `mic-server.py`'s `load_token` is the only code that creates it.
-- The microphone is open only while a client is connected. Keep the limits: `--max-seconds`, `--max-clients`, send timeout for stalled clients.
-- The stand-in in the kit must keep the string `sbx-mic` in its source. `sbxc` uses it to detect a sandbox that is already set up.
-- Never start a sandbox with this repository as its workspace. Code in the sandbox could change scripts that run on the host.
-- Comments, messages and documentation are in English.
+- Bind to `127.0.0.1` only.
+- No secret in the repository. The token lives in `~/.config/sbx-mic/kit-args` (`SBX_MIC_HOME` overrides the directory). Only `load_token` in `mic-server.py` creates it.
+- The microphone is open only while a client is connected. Keep `--max-seconds`, `--max-clients` and the send timeout.
+- The stand-in's source must contain `sbx-mic`. `sbxc` uses it to detect a set-up sandbox.
+- Never create a sandbox with this repository as its workspace: code in it could change scripts that run on the host.
+- English for code, messages and docs.
+- The README states only tested behavior. Test a claim instead of writing "untested" or "should work".
 
 ## Testing
 
-There is no test suite. Verify changes end to end:
+No test suite. Verify end to end, from an empty scratch directory:
 
 ```bash
-sbx kit validate kit --kit-arg micToken=00000000000000000000000000000000
-python3 mic-server.py                                   # terminal 1
-sbx run claude --kit "$PWD/kit" --kit-args-file ~/.config/sbx-mic/kit-args   # terminal 2, from an empty scratch directory
+sbx kit validate <repo>/kit --kit-arg micToken=00000000000000000000000000000000
+python3 <repo>/mic-server.py                                                     # terminal 1
+sbx run claude --kit <repo>/kit --kit-args-file ~/.config/sbx-mic/kit-args       # terminal 2
+sbx exec <sandbox> sh -c 'timeout 2 "$HOME/.local/bin/arecord" -f S16_LE -r 16000 -c 1 -t raw -q - | wc -c'   # > 0
 ```
 
-- Each recording shows up in the server output as `MIC ON` and `MIC OFF` with duration and byte count.
-- Without a sandbox session: `sbx exec <sandbox> sh -c 'timeout 2 "$HOME/.local/bin/arecord" -f S16_LE -r 16000 -c 1 -t raw -q - | wc -c'` must print a non-zero byte count while the server runs.
-- Driving Claude Code from a script needs a pseudo-terminal with a window size set. Without one, holding space does not start a recording. A held key is a repeated space about every 30 ms.
-- Use throwaway sandboxes in empty directories. Remove them afterwards (`sbx rm -f <sandbox>`), along with their kit images (`sbx template ls`, `sbx template rm --force`).
-- Say what was tested and what was only read or researched. The README's "Limits" section lists what is untested.
-
-## Not done yet
-
-- Windows and Linux hosts. The README invites pull requests for both, see its "Contributing" section.
-- Publishing the kit to Docker Hub (`sbx kit push`)
-- A test under a network policy stricter than `allow-all`
+- Every recording shows `MIC ON` / `MIC OFF` with byte count in the server output.
+- Driving Claude Code from a script needs a pty with a window size. A held key is a space about every 30 ms.
+- `sbx kit add` asks for approval and fails under `--no-input`. Leave that prompt to the user.
+- Network policies are global for all local sandboxes. Ask before changing them for a test, and restore them.
+- Remove test sandboxes and their kit images afterwards (`sbx rm -f`, `sbx template ls`, `sbx template rm --force`).
