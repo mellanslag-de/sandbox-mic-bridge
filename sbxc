@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""sbxc: optional shortcut for Claude Code in a Docker Sandbox with the host microphone.
+
+usage: sbxc [DIR] [--name NAME] [--no-attach] [SBX CREATE OPTIONS] [-- CLAUDE ARGS]
+
+  DIR                 project directory, must be the first argument (default: current directory)
+  --name NAME         use or create the sandbox NAME instead of looking it up by DIR
+  --no-attach         create or set up the sandbox, but do not start a session or the mic server
+  SBX CREATE OPTIONS  passed to `sbx create` when the sandbox is new (e.g. -m 8g)
+  -- CLAUDE ARGS      passed to Claude Code (e.g. -- --continue)
+
+sbxc only automates what README.md describes by hand:
+  1. new sandbox:      sbx create claude --kit <repo>/kit --kit-args-file ~/.config/sbx-mic/kit-args DIR
+     existing sandbox without the kit: offers `sbx kit add`
+  2. mic server:       starts mic-server.py unless it is running
+  3. session:          sbx run --name SANDBOX
+  4. afterwards:       stops the mic server when the last sbxc session ends
+
+State (token, log, pid files) lives in ~/.config/sbx-mic, override with SBX_MIC_HOME.
+"""
+import contextlib
+import fcntl
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
+HERE = Path(__file__).resolve().parent
+KIT = HERE / "kit"
+STATE = Path(os.environ.get("SBX_MIC_HOME") or "~/.config/sbx-mic").expanduser()
+PORT = 47130
+ARGS_FILE = STATE / "kit-args"
+LOG_FILE = STATE / "server.log"
+PID_FILE = STATE / "server.pid"
+SESSIONS = STATE / "sessions"
+
+
+def say(msg):
+    print(f"sbxc: {msg}", file=sys.stderr)
+
+
+def die(msg, code=1):
+    say(msg)
+    sys.exit(code)
+
+
+def parse_args(argv):
+    agent_args = []
+    if "--" in argv:
+        split = argv.index("--")
+        argv, agent_args = argv[:split], argv[split + 1:]
+    rest = list(argv)
+    workdir = "."
+    if rest and not rest[0].startswith("-"):
+        workdir = rest.pop(0)
+        if not os.path.isdir(workdir):
+            die(f"{workdir}: not a directory (DIR must be the first argument)")
+    name, attach, create_opts = None, True, []
+    args = iter(rest)
+    for arg in args:
+        if arg in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        elif arg == "--no-attach":
+            attach = False
+        elif arg == "--name":
+            name = next(args, None) or die("--name needs a value")
+        elif arg.startswith("--name="):
+            name = arg.split("=", 1)[1] or die("--name needs a value")
+        else:
+            create_opts.append(arg)
+    return workdir, name, attach, create_opts, agent_args
+
+
+def sbx_json(*args):
+    res = subprocess.run(["sbx", *args], capture_output=True, text=True)
+    if res.returncode != 0:
+        die(f"`sbx {' '.join(args)}` failed: {res.stderr.strip() or res.stdout.strip()}")
+    try:
+        return json.loads(res.stdout or "null")
+    except ValueError:
+        die(f"could not parse the output of `sbx {' '.join(args)}`")
+
+
+def find_sandbox(name, paths):
+    boxes = sbx_json("ls", "--json") or []
+    if name:
+        for box in boxes:
+            if box.get("name") == name:
+                if box.get("agent") != "claude":
+                    die(f"sandbox {name} runs {box.get('agent')}, not claude")
+                return name
+        return None
+    matches = [box["name"] for box in boxes
+               if box.get("agent") == "claude" and (box.get("workspaces") or [None])[0] in paths]
+    if len(matches) > 1:
+        say(f"several sandboxes for this directory: {', '.join(matches)}. "
+            f"Using {matches[0]}, pick another with --name")
+    return matches[0] if matches else None
+
+
+def has_stand_in(name):
+    """True if the sandbox has the arecord stand-in, from the kit or installed by hand."""
+    check = 'grep -q sbx-mic "$HOME/.local/bin/arecord" 2>/dev/null'
+    return subprocess.run(["sbx", "exec", name, "sh", "-c", check],
+                          capture_output=True).returncode == 0
+
+
+def offer_kit(name):
+    """Add the kit to a sandbox that was created without it. Returns True if the mic is usable."""
+    command = ["sbx", "kit", "add", name, str(KIT), "--kit-args-file", str(ARGS_FILE)]
+    say(f"sandbox {name} was created without the sbx-mic kit.")
+    if not sys.stdin.isatty():
+        say("add it with: " + " ".join(command))
+        return False
+    say("`sbx kit add` rebuilds the container: installed packages and files outside the "
+        "workspace are lost, the workspace and Claude's session data stay.")
+    try:
+        answer = input("sbxc: add the kit now? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes", "j", "ja"):
+        say("continuing without the microphone")
+        return False
+    say("sbx asks next whether the sandbox may reach localhost:47130, the mic server.")
+    if subprocess.run(command).returncode != 0:
+        say("`sbx kit add` did not go through, continuing without the microphone")
+        return False
+    return True
+
+
+def check_policy(name):
+    target = f"localhost:{PORT}"
+    res = subprocess.run(["sbx", "policy", "check", "network", "--sandbox", name, target, "--json"],
+                         capture_output=True, text=True)
+    try:
+        allowed = json.loads(res.stdout).get("allowed")
+    except ValueError:
+        return
+    if allowed is False:
+        say(f"warning: the network policy blocks {target} for this sandbox, /voice will get no "
+            f"audio. Allow it with: sbx policy allow network --sandbox {name} {target}")
+
+
+def load_token():
+    """The token file is created by mic-server.py's load_token, the single place that knows how."""
+    spec = importlib.util.spec_from_file_location("mic_server", HERE / "mic-server.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.load_token(str(ARGS_FILE))
+
+
+@contextlib.contextmanager
+def state_lock():
+    with open(STATE / "lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def ping(token):
+    """True if our mic server (same token) answers on the port."""
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=1) as sock:
+            sock.sendall(f"PING {token}\n".encode())
+            sock.settimeout(2)
+            return sock.recv(8).startswith(b"OK")
+    except OSError:
+        return False
+
+
+def port_open():
+    try:
+        socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def start_session(token):
+    """Register this sbxc session and make sure the mic server runs."""
+    SESSIONS.mkdir(exist_ok=True)
+    with state_lock():
+        (SESSIONS / str(os.getpid())).touch()
+        if ping(token):
+            say("mic server already running")
+            return
+        if port_open():
+            die(f"port {PORT} is in use by something that is not our mic server (or uses another "
+                f"token). Find it with: lsof -nP -iTCP:{PORT} -sTCP:LISTEN")
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
+            LOG_FILE.replace(LOG_FILE.with_suffix(".log.1"))
+        with open(LOG_FILE, "a") as log:
+            # own session: closing this terminal must not take the server from other sessions
+            server = subprocess.Popen(
+                [sys.executable, str(HERE / "mic-server.py"), "--port", str(PORT),
+                 "--args-file", str(ARGS_FILE)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True)
+        PID_FILE.write_text(f"{server.pid}\n")
+        for _ in range(50):
+            if ping(token):
+                say(f"mic server started (pid {server.pid}, log {LOG_FILE})")
+                return
+            if server.poll() is not None:
+                break
+            time.sleep(0.1)
+        if server.poll() is None:
+            server.terminate()
+        PID_FILE.unlink(missing_ok=True)
+        die(f"mic server did not start, see {LOG_FILE}")
+
+
+def end_session():
+    """Unregister this session; stop the mic server if no other sbxc session is left."""
+    if not SESSIONS.is_dir():
+        return
+    with state_lock():
+        (SESSIONS / str(os.getpid())).unlink(missing_ok=True)
+        others = 0
+        for entry in SESSIONS.iterdir():
+            if entry.name.isdigit() and alive(int(entry.name)):
+                others += 1
+            else:
+                entry.unlink(missing_ok=True)
+        if others:
+            say(f"mic server keeps running for {others} other sbxc session(s)")
+            return
+        try:
+            pid = int(PID_FILE.read_text())
+        except (OSError, ValueError):
+            return  # server was started by hand: leave it to whoever started it
+        command = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                                 capture_output=True, text=True).stdout
+        if "mic-server.py" in command:
+            os.kill(pid, signal.SIGTERM)
+            say("mic server stopped")
+        PID_FILE.unlink(missing_ok=True)
+
+
+def main():
+    workdir, name, attach, create_opts, agent_args = parse_args(sys.argv[1:])
+    for tool, hint in (("sbx", "install Docker Sandboxes"), ("rec", "brew install sox")):
+        if not shutil.which(tool):
+            die(f"{tool} not found: {hint}")
+    paths = {os.path.abspath(workdir), os.path.realpath(workdir)}
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    token = load_token()
+
+    sandbox = find_sandbox(name, paths)
+    mic = True
+    if sandbox:
+        if create_opts:
+            say(f"sandbox {sandbox} exists, ignoring create options: {' '.join(create_opts)}")
+        if not has_stand_in(sandbox):
+            mic = offer_kit(sandbox)
+    else:
+        say(f"creating a sandbox for {os.path.abspath(workdir)} with the sbx-mic kit")
+        cmd = ["sbx", "create", "claude", "--kit", str(KIT), "--kit-args-file", str(ARGS_FILE),
+               *(["--name", name] if name else []), *create_opts, os.path.abspath(workdir)]
+        if subprocess.run(cmd).returncode != 0:
+            die("`sbx create` failed")
+        sandbox = find_sandbox(name, paths) or die("the new sandbox does not show up in `sbx ls`")
+    if mic:
+        check_policy(sandbox)
+    if not attach:
+        return 0
+
+    def on_signal(signum, _frame):
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGHUP, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    try:
+        if mic:
+            start_session(token)
+        session = subprocess.Popen(["sbx", "run", "--name", sandbox,
+                                    *(["--", *agent_args] if agent_args else [])])
+        while True:
+            try:
+                return session.wait()
+            except KeyboardInterrupt:
+                pass  # Ctrl+C belongs to the session in the foreground, keep waiting for it
+    finally:
+        end_session()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,140 @@
+# syntax=docker/sandbox-kit:3
+#
+# sbx-mic: host microphone for Claude Code /voice inside a Docker Sandbox.
+#
+#   sbx run claude --kit <path-to-this-directory> --kit-args-file ~/.config/sbx-mic/kit-args
+#
+# Needs mic-server.py running on the host. See README.md.
+schemaVersion: "3"
+displayName: sbx-mic
+description: >-
+  Host microphone for Claude Code /voice. Installs an arecord stand-in that
+  fetches raw PCM from mic-server.py on the host (localhost:47130) and turns
+  on Claude Code's voice mode.
+kind: mixin
+provides: ["sbx-mic"]
+version: "1.0.0"
+# Run our install hook after the claude kit has written ~/.claude/settings.json.
+integrates: ["claude"]
+
+args:
+  micToken:
+    required: true
+    pattern: '^[0-9a-f]{32,}$'
+    description: Token of the host mic server, from ~/.config/sbx-mic/kit-args
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - localhost:47130
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        # One step, because `sbx kit add` does not apply `files:` entries yet (sbx 0.55).
+        - description: Install the arecord stand-in and turn on Claude Code voice mode
+          user: agent
+          command:
+            - python3
+            - -c
+            - |
+              SHIM = r'''
+              #!/usr/bin/env python3
+              """arecord stand-in for Docker Sandboxes: fetches raw PCM from mic-server.py on the host.
+
+              Claude Code (2.1.335) finds no audio device in the sandbox and falls back to arecord:
+
+                arecord --version                                   must exit 0
+                arecord -f S16_LE -r 16000 -c 1 -t raw /dev/null    probe; Claude Code remembers a failure
+                                                                    for the whole session, so this never
+                                                                    touches the network and always succeeds
+                arecord -f S16_LE -r 16000 -c 1 -t raw -q -         raw PCM on stdout until SIGTERM
+              """
+              import os
+              import socket
+              import sys
+
+              CONF = os.path.expanduser("~/.config/sbx-mic/conf")
+
+
+              def read_conf():
+                  cfg = {"HOST": "host.docker.internal", "PORT": "47130", "TOKEN": ""}
+                  with open(CONF) as fh:
+                      for line in fh:
+                          key, sep, val = line.strip().partition("=")
+                          if sep:
+                              cfg[key] = val
+                  return cfg
+
+
+              def main():
+                  args = sys.argv[1:]
+                  if "--version" in args:
+                      print("arecord: version 1.2.14 by Jaroslav Kysela <perex@perex.cz> (sbx-mic stand-in)")
+                      return 0
+                  if not args or args[-1] != "-":
+                      return 0  # probe or recording to a file: nothing to do
+                  received = 0
+                  try:
+                      cfg = read_conf()
+                      sock = socket.create_connection((cfg["HOST"], int(cfg["PORT"])), timeout=4)
+                      sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                      sock.sendall(f"MIC {cfg['TOKEN']}\n".encode())
+                      sock.settimeout(None)
+                      out = sys.stdout.fileno()
+                      while True:
+                          data = sock.recv(4096)
+                          if not data:
+                              break
+                          received += len(data)
+                          os.write(out, data)
+                  except BrokenPipeError:
+                      return 0  # the reader went away
+                  except (OSError, ValueError) as exc:
+                      sys.stderr.write(f"arecord (sbx-mic): {exc}\n")
+                      return 1
+                  if received == 0:
+                      sys.stderr.write("arecord (sbx-mic): no audio from the host. Is mic-server.py running "
+                                       "there, and was the sandbox created with the current token?\n")
+                      return 1
+                  return 0
+
+
+              if __name__ == "__main__":
+                  sys.exit(main())
+              '''
+
+              import json, os
+
+              home = os.path.expanduser("~")
+
+
+              def write(path, content, mode):
+                  os.makedirs(os.path.dirname(path), exist_ok=True)
+                  with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as fh:
+                      fh.write(content)
+                  os.chmod(path, mode)
+
+
+              # 1. Where the stand-in finds the host mic server.
+              write(home + "/.config/sbx-mic/conf",
+                    "HOST=host.docker.internal\nPORT=47130\nTOKEN=${{ kit.args.micToken }}\n", 0o600)
+
+              # 2. The arecord stand-in. ~/.local/bin comes first in the sandbox PATH.
+              write(home + "/.local/bin/arecord", SHIM.lstrip(), 0o755)
+
+              # 3. Voice mode: the same keys /voice writes when it turns it on (Claude Code 2.1.335).
+              settings = home + "/.claude/settings.json"
+              try:
+                  with open(settings) as fh:
+                      cfg = json.load(fh)
+              except FileNotFoundError:
+                  cfg = {}
+              voice = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {}
+              cfg["voiceEnabled"] = True
+              voice["enabled"] = True
+              voice.setdefault("mode", "hold")
+              cfg["voice"] = voice
+              write(settings, json.dumps(cfg, indent=2) + "\n", 0o644)

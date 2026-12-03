@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# state lives in ~/.config/sbx-mic, never in the repo
+kit-args
+*.log
+*.pid
