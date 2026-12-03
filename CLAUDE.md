@@ -12,6 +12,8 @@ Supported today: Claude Code `/voice` in Docker Sandboxes (`sbx`) on a macOS hos
 
 The public interface is `mic-server.py` plus the kit, used with plain `sbx` commands. `sbxc` must stay a thin layer over those two. Do not add behavior that only works through `sbxc`.
 
+The README leads with `sbxc` as the quick start and documents the plain `sbx` commands right after it. Keep both paths working and documented.
+
 No build step, no dependencies beyond the Python standard library, SoX and `sbx`.
 
 ## Naming

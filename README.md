@@ -2,6 +2,9 @@
 
 Voice input for coding agents that run in a sandbox without an audio device.
 
+> [!IMPORTANT]
+> Runs on macOS hosts only for now, with Claude Code in Docker Sandboxes (`sbx`). Windows and Linux hosts are not supported yet. [Pull requests are welcome](#contributing).
+
 A small server on the host opens the microphone on demand and streams raw audio over a local TCP connection. Inside the sandbox, a stand-in for the recorder command fetches that stream and hands it to the agent.
 
 | Part | Supported today | Notes |
@@ -14,7 +17,7 @@ Why this exists: a Docker Sandbox is a Linux microVM without a sound card, and a
 
 ## Requirements
 
-- Python 3 on the host
+- macOS host with Python 3
 - [SoX](https://sourceforge.net/projects/sox/) on the host: `brew install sox`
 - Docker Sandboxes (`sbx`), signed in with `sbx login`
 - A Claude subscription that Claude Code in the sandbox is logged in with. `/voice` does not work with an API key.
@@ -23,7 +26,38 @@ Why this exists: a Docker Sandbox is a Linux microVM without a sound card, and a
 
 ```bash
 git clone https://github.com/mellanslag-de/sandbox-mic-bridge.git ~/src/sandbox-mic-bridge
+echo 'alias sbxc="$HOME/src/sandbox-mic-bridge/sbxc"' >> ~/.zshrc
 ```
+
+Open a new terminal, go to your project directory and run:
+
+```bash
+sbxc
+```
+
+In Claude Code, hold space, speak, release. The dictation language is set in `/config`. On the first dictation macOS asks for microphone access for the terminal app.
+
+`sbxc` is a convenience wrapper that replaces `sbx run claude`. Each call does four things:
+
+1. Creates the sandbox with the kit if the directory has none
+2. Offers `sbx kit add` for a sandbox without the kit
+3. Starts the mic server unless it is running (log in `~/.config/sbx-mic/server.log`)
+4. Starts the session and stops the server when the last `sbxc` session ends
+
+```bash
+sbxc                      # sandbox for the current directory
+sbxc ~/projects/foo       # sandbox for another directory
+sbxc . -m 8g              # options for `sbx create` when the sandbox is new
+sbxc --name foo           # use that sandbox, or create it under this name
+sbxc -- --continue        # arguments for Claude Code
+sbxc --no-attach          # create only, start no session
+```
+
+Instead of the alias, a symlink works too: `ln -s ~/src/sandbox-mic-bridge/sbxc ~/.local/bin/sbxc`.
+
+## Without `sbxc`: plain `sbx` commands
+
+`sbxc` is optional. It only automates the following steps, which use the same server and the same kit.
 
 Terminal 1, start the mic server:
 
@@ -38,8 +72,6 @@ Terminal 2, create the sandbox from your project directory:
 ```bash
 sbx run claude --kit ~/src/sandbox-mic-bridge/kit --kit-args-file ~/.config/sbx-mic/kit-args
 ```
-
-In Claude Code, hold space, speak, release. The dictation language is set in `/config`. On the first dictation macOS asks for microphone access for the terminal app that runs the server.
 
 `--kit` is only accepted when the sandbox is created. Later sessions start with plain `sbx run claude`. The server has to be running while you dictate.
 
@@ -76,7 +108,7 @@ microphone -> rec (SoX) -> mic-server.py  <-  arecord stand-in -> Claude Code /v
 |---|---|---|
 | `mic-server.py` | host | listens on `127.0.0.1:47130`, starts SoX `rec` per connection and sends the audio |
 | `kit/sbx-mic.yaml` | sandbox, at creation | installs the `arecord` stand-in that connects to `host.docker.internal:47130` |
-| `sbxc` | host | optional shortcut, see below |
+| `sbxc` | host | convenience wrapper around the two parts above |
 
 The microphone is open only while a recording is running. macOS shows the orange dot in the menu bar during that time.
 
@@ -91,32 +123,6 @@ State lives outside the repository in `~/.config/sbx-mic/` (override with `SBX_M
 
 - `kit-args`: the token as a line `micToken=<hex>`, shared secret between server and sandboxes
 - `server.log`, `server.pid`, `sessions/`, `lock`: only with `sbxc`
-
-## Optional: `sbxc`
-
-`sbxc` wraps the steps above in one command. It uses the same kit and the same server.
-
-```bash
-echo 'alias sbxc="$HOME/src/sandbox-mic-bridge/sbxc"' >> ~/.zshrc
-```
-
-A symlink works too: `ln -s ~/src/sandbox-mic-bridge/sbxc ~/.local/bin/sbxc`.
-
-```bash
-sbxc                      # sandbox for the current directory
-sbxc ~/projects/foo       # sandbox for another directory
-sbxc . -m 8g              # options for `sbx create` when the sandbox is new
-sbxc --name foo           # use that sandbox, or create it under this name
-sbxc -- --continue        # arguments for Claude Code
-sbxc --no-attach          # create only, start no session
-```
-
-Each call does four things:
-
-1. Creates the sandbox with the kit if the directory has none
-2. Offers `sbx kit add` for a sandbox without the kit
-3. Starts the mic server unless it is running (log in `~/.config/sbx-mic/server.log`)
-4. Starts the session and stops the server when the last `sbxc` session ends
 
 ## Security
 
